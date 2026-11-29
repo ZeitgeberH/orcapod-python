@@ -119,6 +119,7 @@ Each result row holds these columns about the function (`__pf_var_` prefix):
 | `function_signature_hash` | `bytes` | `large_binary` | yes | the hash of the function's declared interface |
 | `function_content_hash` | `bytes \| None` | `large_binary` | yes | the hash of the function as written (a lambda: its enclosing lines); absent when its source cannot be read (a plain REPL, `python -c`, `exec`) or, for a function other than a lambda, does not start at a `def` statement |
 | `git_hash` | `str` | `large_string` | yes | the git commit of the function's file or working directory, with `-dirty`, `-untracked` and `-<source>` suffixes; `unknown` outside git |
+| `output_keys` | `list[str] \| None` | `large_list<item: large_string>` | yes | the output names in declared order on every new row. Null means the row predates this column. Nothing compares this column today |
 
 and these about how it was computed (`__pf_exec_` prefix):
 
@@ -138,6 +139,9 @@ The two hashes, each stored as `<label>:` followed by its digest:
 
 Results are reused by the function's identity (its uri) and the input data hash alone;
 these columns record what produced each row and are not compared on a cache hit.
+Metadata reads supply a null `__pf_var_output_keys` for older prerelease results, including
+when the table was written entirely before that column existed. Use a new result table with
+the current schema when adding results to a prerelease store that lacks the column.
 
 ## The common columns, `rdb_v1`
 
@@ -183,7 +187,7 @@ stored = types_store.get_all_records(next(p for p in types_store.list_sources() 
 print([name for name in stored.column_names if not name.startswith("__pf_")])
 # ['__input_data_hash', 'total', 'label', '_source_total', '_source_label', '__pod_ts', '__data_context']
 print([name for name in stored.column_names if name.startswith("__pf_var_")])
-# ['__pf_var_function_name', '__pf_var_function_version', '__pf_var_function_module', '__pf_var_function_signature_hash', '__pf_var_function_content_hash', '__pf_var_git_hash']
+# ['__pf_var_function_name', '__pf_var_function_version', '__pf_var_function_module', '__pf_var_function_signature_hash', '__pf_var_function_content_hash', '__pf_var_git_hash', '__pf_var_output_keys']
 ```
 
 ## The pipeline columns, `pdb_v2`
