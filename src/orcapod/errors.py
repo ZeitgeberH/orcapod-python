@@ -880,7 +880,7 @@ class OrcapodDatabaseContentWarning(UserWarning):
 
 
 class ProvisionalHashWarning(UserWarning):
-    """A value type or an operator was used whose identity is provisional.
+    """A feature was used whose identity is provisional.
 
     The library value types (``numpy.ndarray``, ``torch.Tensor``, pandas and polars
     ``DataFrame`` and ``Series``) are hashed and stored with formats that may still
@@ -901,6 +901,13 @@ class ProvisionalHashWarning(UserWarning):
     ``PollingSource``) has a default source id and a content hash that are not frozen
     with data context v1. The warning is issued once per source kind per process, when
     the source is constructed (also from a saved config).
+
+    A provisional side-effect pod (ITL-555) may change its identity, delivery rules,
+    and log layout in a later version. Stored tables at the pod and downstream may
+    move, and a delivery may be repeated once after an upgrade. Function pods configured
+    to take the invocation context (ITL-947) are also provisional, including their identity,
+    when they are called, and where their results are stored. Building a provisional pod or
+    loading a saved job or blueprint containing it warns once per pod kind per process.
 
     To silence it, call ``warnings.filterwarnings("ignore",
     category=ProvisionalHashWarning)`` after importing Orcapod. Python's ``-W`` option

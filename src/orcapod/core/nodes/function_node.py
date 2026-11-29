@@ -73,6 +73,7 @@ import orcapod.core.row_ids as row_ids
 from orcapod.core.data_function import output_source_info
 from orcapod.core.datagrams.tag_data import Data, EmptyData, Tag
 from orcapod.core.row_ids import INSTANCE_ID_COL, RECORD_ID_COL
+from orcapod.core.provisional_pods import CONTEXT_FUNCTION_POD, warn_provisional_pod
 from orcapod.errors import (
     EphemeralResultMissingError,
     InputValidationError,
@@ -1157,6 +1158,8 @@ class FunctionNode(FunctionNodeBase):
         node._load_status = LoadStatus.UNAVAILABLE
 
         node._node_type = descriptor["node_type"]
+        if node._node_type == "side_effect_function":
+            warn_provisional_pod(CONTEXT_FUNCTION_POD)
 
         return node
 
@@ -1902,6 +1905,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # their pipeline paths, and new files also record their result path.
         pod_uri = node._stored_node_uri
         if node._node_type == "side_effect_function":
+            warn_provisional_pod(CONTEXT_FUNCTION_POD)
             pod_uri = ("side_effect_function",) + pod_uri
         node._stored_result_record_path = tuple(
             descriptor.get("result_record_path", pod_uri)
