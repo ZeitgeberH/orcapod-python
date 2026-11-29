@@ -1825,6 +1825,92 @@ class _CommittedSnapshot:
     dataset_filesystem: "pa_fs.FileSystem | None" = None
 
 
+# Credential keys and their exact aliases. Native spellings come from object_store
+# 0.13.2's aws/azure/gcp builder FromStr tables and deltalake 1.6.6's AWS option
+# constants and UnityCatalogConfigKey parser. For OpenDAL, deltalake's
+# crates/opendal/src/config.rs strips "opendal." and forwards the remainder to the
+# services enabled in python/Cargo.toml. Their OpenDAL 0.56.0 config.rs fields and
+# serde aliases supply the prefixed spellings below. Include a key only when
+# its value carries secret material, such as the signing half of an access-key
+# pair or an inline service-account key. Preserve identifiers such as access-key
+# IDs and role ARNs, file locators, and other non-secret values verbatim.
+_CREDENTIAL_STORAGE_OPTION_KEYS = frozenset(
+    {
+        "access_key",
+        "access_token",
+        "account_key",
+        "aws_secret_access_key",
+        "aws_secret_access_key_dynamodb",
+        "aws_session_token",
+        "aws_session_token_dynamodb",
+        "aws_sse_customer_key_base64",
+        "aws_token",
+        "azure_client_secret",
+        "azure_fabric_session_token",
+        "azure_storage_access_key",
+        "azure_storage_account_key",
+        "azure_storage_client_secret",
+        "azure_storage_master_key",
+        "azure_storage_sas_key",
+        "azure_storage_sas_token",
+        "azure_storage_token",
+        "bearer_token",
+        "certificate_password",
+        "client_secret",
+        "databricks_access_token",
+        "databricks_client_secret",
+        "databricks_token",
+        "fabric_session_token",
+        "google_bearer_token",
+        "google_service_account_key",
+        "master_key",
+        "opendal.access_key",
+        "opendal.access_key_secret",
+        "opendal.account_key",
+        "opendal.application_key",
+        "opendal.aws_secret_access_key",
+        "opendal.aws_session_token",
+        "opendal.aws_sse_customer_key_base64",
+        "opendal.aws_token",
+        "opendal.azure_storage_access_key",
+        "opendal.azure_storage_account_key",
+        "opendal.azure_storage_master_key",
+        "opendal.azure_storage_sas_key",
+        "opendal.azure_storage_sas_token",
+        "opendal.client_secret",
+        "opendal.credential",
+        "opendal.delegation",
+        "opendal.encryption_key",
+        "opendal.google_service_account_key",
+        "opendal.master_key",
+        "opendal.password",
+        "opendal.sas_key",
+        "opendal.sas_token",
+        "opendal.secret_access_key",
+        "opendal.secret_key",
+        "opendal.security_token",
+        "opendal.server_side_encryption_customer_key",
+        "opendal.service_account_key",
+        "opendal.session_token",
+        "opendal.temp_url_key",
+        "opendal.token",
+        "opendal.tos_secret_access_key",
+        "opendal.tos_security_token",
+        "opendal.volcengine_secret_access_key",
+        "opendal.volcengine_session_token",
+        "sas_key",
+        "sas_token",
+        "secret_access_key",
+        "service_account_key",
+        "session_token",
+        "sse_customer_key_base64",
+        "token",
+        "unity_access_token",
+        "unity_client_secret",
+    }
+)
+
+
 class DeltaTableDatabase:
     """
     A Delta table database with clear insert vs update semantics.
@@ -3605,7 +3691,13 @@ class DeltaTableDatabase:
         )
 
     def to_config(self, db_registry: Any = None) -> dict[str, Any]:
-        """Serialize database configuration to a JSON-compatible dict."""
+        """Serialize the database with listed secret storage options omitted.
+
+        Option names are matched case-insensitively against the table in
+        `docs/concepts/pipeline-job.md` (Delta storage options omitted on save).
+        The root URI and all other option values are saved verbatim, including
+        any credentials embedded in URL or path values.
+        """
         config: dict[str, Any] = {
             "type": "delta_table",
             "root_uri": self._root_uri,  # renamed from "base_path"
@@ -3616,6 +3708,21 @@ class DeltaTableDatabase:
         }
         if self._storage_options:
             config["storage_options"] = self._storage_options
+        return self.config_for_resave(config)
+
+    @classmethod
+    def config_for_resave(cls, config: dict[str, Any]) -> dict[str, Any]:
+        """Omit dedicated credential options from live and retained configurations."""
+        options: object = config.get("storage_options")
+        if isinstance(options, dict):
+            config = {
+                **config,
+                "storage_options": {
+                    name: value
+                    for name, value in cast("dict[str, object]", options).items()
+                    if name.lower() not in _CREDENTIAL_STORAGE_OPTION_KEYS
+                },
+            }
         return config
 
     @classmethod
@@ -3637,9 +3744,12 @@ class DeltaTableDatabase:
             # Legacy format (pre-ENG-341): "base_path" was the root URI string
             root_uri = config["base_path"]
             _path_prefix = ()
+        options: dict[str, str | None] = config.get("storage_options") or {}
         return cls(
             base_path=root_uri,
-            storage_options=config.get("storage_options"),
+            storage_options={
+                name: value for name, value in options.items() if value is not None
+            },
             create_base_path=True,
             batch_size=config.get("batch_size", 1000),
             max_hierarchy_depth=config.get("max_hierarchy_depth", 10),
