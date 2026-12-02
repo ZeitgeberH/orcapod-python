@@ -49,6 +49,7 @@ from orcapod.databases.spiraldb_schema_table import (
     describe_difference,
 )
 from orcapod.databases.spiraldb_sign_in import require_sign_in, saved_login_path
+from orcapod.databases.spiraldb_store_tables import StoreTables
 from orcapod.errors import (
     NullInNonNullableColumnError,
     SpiralDBWriteNotSupportedError,
@@ -226,6 +227,16 @@ def _open_keyed_table(
             if str(exc).strip() != f"resource not found: {project_id}.{dataset}.{name}":
                 raise
             return None
+
+
+def _open_keyed_table_by_id(client: Any, table_id: str) -> Any:
+    """Return the latest snapshot of the keyed table with id ``table_id``.
+
+    Opened here, so spiral-sdk's keyed-table deprecation is ignored for it as for every
+    other open Orcapod makes (``_ignore_keyed_table_deprecation``).
+    """
+    _ignore_keyed_table_deprecation()
+    return client.keyed_table_by_id(table_id)
 
 
 def _create_keyed_table(
@@ -949,6 +960,11 @@ class SpiralDBConnector:
         dataset: Dataset within the project. Defaults to ``"default"``.
         overrides: Optional: ``{"server.url": "https://api.spiraldb.dev"}``, the address
             of the service. Any other key is refused.
+        _store: Open the dataset as a pipeline store (``spiraldb_store_tables``), for
+            ``ConnectorArrowDatabase``: tables named from their paths, rows through the
+            store codec. Private until the store is switched on (ITL-1446): such a
+            connector is not saved, and its tables are read and written only through
+            ``ConnectorArrowDatabase``.
     """
 
     def __init__(
@@ -956,6 +972,8 @@ class SpiralDBConnector:
         project_id: str,
         dataset: str = "default",
         overrides: dict[str, str] | None = None,
+        *,
+        _store: bool = False,
     ) -> None:
         self._project_id = project_id
         self._dataset = dataset
@@ -979,12 +997,54 @@ class SpiralDBConnector:
             lambda doing: _service_call(f"{doing} of {project_id}/{dataset}", health),
             _kept_rows_for(_api_url(overrides), project_id, dataset),
         )
+        # Kept after ``close`` releases the store's tables, so a closed store connector
+        # never acts as a plain one.
+        self._store_mode = _store
+        self._store: StoreTables | None = None
+        if _store:
+            self._store = StoreTables(
+                sp,
+                project_id,
+                dataset,
+                lambda name: _open_keyed_table(
+                    client, project_id, dataset, name, health
+                ),
+                lambda table_id: _open_keyed_table_by_id(client, table_id),
+                lambda name, key: _create_keyed_table(
+                    client, project_id, dataset, name, key, exist_ok=False
+                ),
+                lambda: _list_keyed_tables(client, project_id, dataset),
+                lambda doing: _service_call(
+                    f"{doing} of {project_id}/{dataset}", health
+                ),
+            )
 
     def _require_open(self) -> None:
         """Raise RuntimeError if this connector has been closed."""
         if self._closed:
             raise RuntimeError("SpiralDBConnector is closed")
         require_same_process(self._pid)
+
+    def _store_tables(self) -> StoreTables | None:
+        """The store's tables, or ``None`` on a plain connector.
+
+        For ``ConnectorArrowDatabase``, the only reader and writer of a store's tables.
+
+        Raises:
+            RuntimeError: If this is a store-mode connector and it has been closed.
+        """
+        if not self._store_mode:
+            return None
+        self._require_open()
+        return self._store
+
+    def _refuse_in_store_mode(self) -> None:
+        """Refuse an operation on raw tables of a store-mode connector."""
+        if self._store_mode:
+            raise ValueError(
+                "a store-mode SpiralDB connector reads and writes its tables through "
+                "ConnectorArrowDatabase only, never as raw tables"
+            )
 
     def share_client(self) -> SpiralDBConnector:
         """Return an independently closable connector in the same SDK client scope."""
@@ -1020,6 +1080,7 @@ class SpiralDBConnector:
             Sorted list of plain table name strings (no ``dataset.`` prefix).
         """
         self._require_open()
+        self._refuse_in_store_mode()
         with self._service_call("list the tables of", "*"):
             listed = _list_keyed_tables(self._client, self._project_id, self._dataset)
         with _about_table(f"{self._project_id}/{self._dataset}"):
@@ -1046,9 +1107,11 @@ class SpiralDBConnector:
 
         Raises:
             SpiralDBTableNotFoundError: If there is no such table.
-            ValueError: If the name is the schema table's.
+            ValueError: If the name is the schema table's, or this connector is in store
+                mode.
         """
         self._require_open()
+        self._refuse_in_store_mode()
         self._require_user_table(table_name)
         missing = f"Table not found: {self._project_id}.{self._dataset}.{table_name}"
         if (
@@ -1187,6 +1250,7 @@ class SpiralDBConnector:
                 non-nullable column (naming the table and the column).
         """
         self._require_open()
+        self._refuse_in_store_mode()
         if params is not None:
             logger.warning(
                 "SpiralDBConnector does not support query parameters; "
@@ -1397,6 +1461,9 @@ class SpiralDBConnector:
             del self._client
             del self._shared
             del self._schemas
+            # The store's tables hold the client too; a connector from
+            # ``share_client`` keeps its own reference to them.
+            self._store = None
 
     def __enter__(self) -> SpiralDBConnector:
         return self
@@ -1413,7 +1480,13 @@ class SpiralDBConnector:
 
         Raises:
             RuntimeError: If this connector has been closed.
+            ValueError: If this connector is in store mode, which is not saved yet.
         """
+        if self._store_mode:
+            raise ValueError(
+                "a store-mode SpiralDB connector is not saved: the store is not "
+                "switched on yet (ITL-1446)"
+            )
         self._require_open()
         return {
             "connector_type": "spiraldb",
