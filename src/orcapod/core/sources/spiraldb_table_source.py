@@ -934,7 +934,12 @@ class SpiralDBTableSource(RootSource):
         # A given asof never moves: its own version's record is read again (a new
         # handle reads it afresh) and compared, as reads used to do before ITL-1774.
         given = self._given_asof
-        raw_schema = table.arrow_schema(asof=given)
+        # The snapshot this check reads, when the pinned handle opened it, costs no
+        # further round trip for its schema as SpiralDB reports it (ITL-1791). Only
+        # that exact version is taken over, so a moving source keeps one snapshot.
+        # Its recorded schema is still read again, so a schema recorded again since
+        # is refused here.
+        raw_schema = table.arrow_schema(asof=given, reuse_snapshot_of=self._handle)
         require_source_column_names(raw_schema.names)
         schema = arrow_utils.drop_system_columns(raw_schema.empty_table()).schema
         if not schema.equals(self._table_schema, check_metadata=True):

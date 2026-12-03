@@ -742,12 +742,19 @@ class SpiralDBTable:
         duplicate._connector = connector
         return duplicate
 
-    def _reading(self, table: Any) -> _Reading:
-        """Return how a snapshot of this table is read, worked out once per version."""
+    def _reading(self, table: Any, *, found: pa.Schema | None = None) -> _Reading:
+        """Return how a snapshot of this table is read, worked out once per version.
+
+        Args:
+            table: The SDK's handle of the snapshot.
+            found: The snapshot's schema as SpiralDB reports it, if already known.
+        """
         self._connector._require_open()  # pyright: ignore[reportPrivateUsage]  # owns the handle
         version = str(table.version_id)
         if version not in self._readings:
-            self._readings[version] = self._connector._reading(table, self._table_name)  # pyright: ignore[reportPrivateUsage]  # owns the handle
+            self._readings[version] = self._connector._reading(  # pyright: ignore[reportPrivateUsage]  # owns the handle
+                table, self._table_name, found=found
+            )
         return self._readings[version]
 
     @property
@@ -760,17 +767,46 @@ class SpiralDBTable:
         """The primary-key column names in declaration order (no round trip)."""
         return list(self._table.key_columns)
 
-    def arrow_schema(self, asof: int | None = None) -> pa.Schema:
+    def arrow_schema(
+        self, asof: int | None = None, *, reuse_snapshot_of: SpiralDBTable | None = None
+    ) -> pa.Schema:
         """The schema of the batches ``scan_batches`` yields (``get_arrow_schema``).
 
         Args:
             asof: Of this version; ``None`` for the version of the lookup.
+            reuse_snapshot_of: An earlier lookup by the same connector. Reuse the
+                exact snapshot's reported schema and, for an older version, its SDK
+                handle if the requested version already existed (ITL-1791). This
+                lookup still validates the recorded schema.
 
         Raises:
             TableSchemaError: If the table's row in the schema table cannot be read, or
                 disagrees with the table.
         """
-        return self._reading(self._at(asof)).schema
+        found = None
+        earlier = reuse_snapshot_of
+        if (
+            earlier is not None
+            and earlier._connector is self._connector
+            and earlier.table_id == self.table_id
+        ):
+            own = str(self._table.version_id)
+            version = own if asof is None else str(asof)
+            earlier_latest = str(earlier._table.version_id)
+            opened = None
+            if version == earlier_latest:
+                opened = earlier._table
+            elif int(version) < int(earlier_latest):
+                # An asof ahead of the earlier lookup can have resolved to an
+                # empty snapshot that reports the requested version anyway.
+                opened = earlier._versions.get(version)
+            if opened is not None and str(opened.version_id) == version:
+                if version != own:
+                    self._versions.setdefault(version, opened)
+                reading = earlier._readings.get(version)
+                if reading is not None:
+                    found = reading.found
+        return self._reading(self._at(asof), found=found).schema
 
     def version(self) -> int:
         """The table's version at the lookup (``get_table_version``)."""
@@ -1267,16 +1303,26 @@ class SpiralDBConnector:
             )
         return row.schema
 
-    def _reading(self, table: Any, table_name: str) -> _Reading:
+    def _reading(
+        self, table: Any, table_name: str, found: pa.Schema | None = None
+    ) -> _Reading:
         """Return how an opened snapshot of ``table_name`` is read.
+
+        Args:
+            table: The SDK's handle of the snapshot.
+            table_name: Plain table name.
+            found: The snapshot's schema as SpiralDB reports it, when known already;
+                ``None`` reads it (a round trip).
 
         Raises:
             TableSchemaError: If the table's row cannot be read or disagrees with it.
         """
         self._require_open()
         qualified = self._qualified(table_name)
-        with self._service_call("read the schema of", table_name):
-            found = table.schema()
+        if found is None:
+            with self._service_call("read the schema of", table_name):
+                reported: pa.Schema = table.schema()
+            found = reported
         with _about_table(qualified):
             recorded = self._recorded_schema(table, table_name, found)
         return _Reading(found, recorded, qualified)
