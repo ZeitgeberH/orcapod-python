@@ -29,6 +29,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from orcapod import contexts
+from orcapod.core.base import isolating_identity_hashes
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.core.data_tags import (
     mark_data_tags,
@@ -87,6 +88,7 @@ from orcapod.contexts.stored import (
     data_context_field,
     find_stale_tables,
     require_storable,
+    require_storable_path,
     keep_rows_of_data_context,
     require_same_data_context,
     describe_database_table,
@@ -596,13 +598,15 @@ class OperatorNodeBase(StreamBase):
         """
         if self._operator is None:
             return self._stored_pipeline_path
-        if self._node_identity_path_cache is not None:
+        isolated = isolating_identity_hashes()
+        if not isolated and self._node_identity_path_cache is not None:
             return self._node_identity_path_cache
         # Hashes inside a path are bare hex digests: a label never enters a name.
         path = self.node_uri + (f"schema:{self.pipeline_hash().to_hex()}",)
         if self._table_scope != "pipeline_hash":
             return path + (f"instance:{self.content_hash().to_hex()}",)
-        self._node_identity_path_cache = path
+        if not isolated:
+            self._node_identity_path_cache = path
         return path
 
     @property
@@ -1058,8 +1062,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
 
         With caching on, checks the cache's own columns (``__node_content_hash``,
         ``__data_context``, and the entry id and insertion time every row is stored
-        with, ``_stored_only_fields``); the operator's output columns are checked
-        when they are written. Nothing is computed and nothing changes.
+        with, ``_stored_only_fields``). For writable SpiralDB, it also checks the
+        output columns whose Arrow types are known without reading rows.
 
         Args:
             pipeline_database: The database for the cache.
@@ -1071,6 +1075,12 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         """
         if cache_mode == CacheMode.OFF:
             return
+        require_database_keeps_marker(pipeline_database, stream_data_tags(self))
+        require_storable_path(
+            pipeline_database, lambda: self._stored_table_path, node_label=self.label
+        )
+        from orcapod.databases.spiraldb_write_scope import writable_connectors
+
         try:
             require_storable(
                 pipeline_database,
@@ -1082,6 +1092,10 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                     ]
                 ),
             )
+            if writable_connectors((pipeline_database,)):
+                output = self._typed_zero_row_table()
+                if output is not None:
+                    require_storable(pipeline_database, output.schema)
         except UnstorableColumnError as exc:
             exc.add_context(node_label=self.label)
             raise
@@ -1110,14 +1124,13 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
         refuse_restricted_operator_cache(self, cache_mode)
-        if cache_mode != CacheMode.OFF:
-            # A stored table states its data-tags; refuse a database that
-            # cannot, before anything runs or is written (ITL-1019).
-            require_database_keeps_marker(pipeline_database, stream_data_tags(self))
-
-        # A database that cannot store the cache refuses it now, before anything
-        # runs or changes (ITL-1162).
         self.require_storable_tables(pipeline_database, cache_mode)
+        self._attach_databases(pipeline_database, cache_mode)
+
+    def _attach_databases(
+        self, pipeline_database: ArrowDatabaseProtocol, cache_mode: CacheMode
+    ) -> None:
+        """Install a database and cache mode that have passed attachment checks."""
         self._skipped_rows_reported = False
         self._stale_tables_checked = False
         self._row_count_checked = False
