@@ -29,7 +29,10 @@ from typing import TYPE_CHECKING, Any, cast
 from contextlib import nullcontext
 
 from orcapod.logical_types.database_hooks import register_discovered_logical_types
-from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
+from orcapod.protocols.database_protocols import (
+    ArrowDatabaseProtocol,
+    PublisherIdentityProtocol,
+)
 from orcapod.protocols.spiraldb_run import (
     InOrderFlushProtocol,
     SpiralDBRunLookupProtocol,
@@ -91,6 +94,12 @@ class ExtensionAwareDatabase:
         """Read the current stored schema from the wrapped database."""
         return self._db.get_table_schema(record_path)
 
+    def get_publisher_identity(self) -> str | None:
+        """Return the wrapped database's authenticated identity when available."""
+        if isinstance(self._db, PublisherIdentityProtocol):
+            return self._db.get_publisher_identity()
+        return None
+
     def spiral_records_match_context(
         self, record_path: tuple[str, ...], current: str
     ) -> bool:
@@ -131,6 +140,8 @@ class ExtensionAwareDatabase:
         record_id: bytes,
         record_id_column: str | None = None,
         flush: bool = False,
+        *,
+        committed_only: bool = False,
     ) -> pa.Table | None:
         return self._process(
             self._db.get_record_by_id(
@@ -138,6 +149,7 @@ class ExtensionAwareDatabase:
                 record_id,
                 record_id_column=record_id_column,
                 flush=flush,
+                committed_only=committed_only,
             )
         )
 
@@ -182,6 +194,7 @@ class ExtensionAwareDatabase:
         flush: bool = False,
         *,
         columns: Collection[str] | None = None,
+        committed_only: bool = False,
     ) -> pa.Table | None:
         return self._process(
             self._db.get_records_with_column_value(
@@ -189,6 +202,7 @@ class ExtensionAwareDatabase:
                 column_values,
                 record_id_column=record_id_column,
                 flush=flush,
+                committed_only=committed_only,
                 **({"columns": columns} if columns is not None else {}),
             )
         )

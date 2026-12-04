@@ -2158,10 +2158,18 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 configuration exactly (a ``CSVSource`` whose explicit schema holds
                 Arrow metadata); nothing is written then.
         """
+        from pathlib import Path as _Path
+
+        path = _Path(path)
+        text = self._saved_text()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8", newline="\n")
+
+    def _saved_text(self) -> str:
+        """Encode the job in its saved-job format."""
         import json as _json
         import os
         import tempfile
-        from pathlib import Path as _Path
 
         from orcapod.pipeline.serialization import (
             PIPELINE_JOB_FORMAT_VERSION,
@@ -2177,9 +2185,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             raise ValueError("No compiled pipeline to save.")
 
         pipeline = self.compiled_pipeline
-
-        path = _Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
 
         # Save the pipeline blueprint inline via a temporary file
         with tempfile.NamedTemporaryFile(suffix=".json", delete=False, mode="w") as tmp:
@@ -2251,8 +2256,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             },
         }
 
-        with open(path, "w") as f:
-            _json.dump(output, f, indent=2)
+        return _json.dumps(output, indent=2)
 
     def _run_record(self) -> dict[str, Any]:
         """Return the run metadata to write to a job file."""
@@ -2418,9 +2422,12 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 or a ``writable`` that is not a boolean is refused whatever
                 database is given, also when none is (checked first).
         """
-        with open(path) as stream:
+        with open(path, encoding="utf-8") as stream:
             return cls._load_saved_job(
-                stream, database, result_database=result_database, read_only=read_only
+                stream,
+                database=database,
+                result_database=result_database,
+                read_only=read_only,
             )
 
     @classmethod

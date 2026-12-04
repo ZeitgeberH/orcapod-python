@@ -1,0 +1,925 @@
+"""Publish saved jobs and retrieve their stored results through a fresh repository."""
+
+from __future__ import annotations
+
+import importlib
+import json
+import subprocess
+import sys
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
+from unittest.mock import patch
+
+import pytest
+
+from orcapod import (
+    PipelineJob,
+    PipelinePublication,
+    PipelinePublicationConflictError,
+    PipelineRepository,
+    SourceOnlyPipelineJob,
+    function_pod,
+)
+from orcapod.databases import (
+    ConnectorArrowDatabase,
+    DeltaTableDatabase,
+    InMemoryArrowDatabase,
+    SpiralDBKeyedConnector,
+    SQLiteConnector,
+)
+from orcapod.pipeline.repository import PIPELINE_JSON_HASH_LABEL
+from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
+from orcapod.sources import DictSource
+from tests.test_databases import fake_spiral_sdk
+
+
+@function_pod(output_keys="total")
+def add(x: int, y: int) -> int:
+    return x + y
+
+
+def _run_job(
+    name: str | tuple[str, ...],
+    database: ArrowDatabaseProtocol,
+    value: int,
+    *,
+    label: str = "total",
+    source_id: str | None = None,
+    reverse_layout: bool = False,
+    run: bool = True,
+    result_database: ArrowDatabaseProtocol | None = None,
+) -> PipelineJob:
+    rows = [
+        {"group": "a", "trial": 1, "x": value, "y": 1},
+        {"group": "a", "trial": 2, "x": value, "y": 2},
+    ]
+    tags = ["group", "trial"]
+    if reverse_layout:
+        rows = [dict(reversed(tuple(row.items()))) for row in rows]
+        tags.reverse()
+    source = DictSource(
+        data=rows,
+        tag_columns=tags,
+        tag_only_columns=True,
+        source_id=source_id or f"measurements_{value}",
+    )
+    job = PipelineJob(name=name, database=database, result_database=result_database)
+    with job:
+        _ = add.pod(source, label=label)
+    if run:
+        job.run()
+    return job
+
+
+def _totals(job: PipelineJob) -> list[int]:
+    table = job.nodes["total"].as_source().as_table().sort_by("trial")
+    return cast(list[int], table["total"].to_pylist())
+
+
+@pytest.fixture(params=("memory", "delta", "sqlite", "spiral"))
+def open_repository_database(
+    request: pytest.FixtureRequest, tmp_path: Path
+) -> Iterator[Callable[[], ArrowDatabaseProtocol]]:
+    with ExitStack() as cleanup:
+        if request.param == "memory":
+            memory = InMemoryArrowDatabase()
+            yield lambda: memory.at()
+        elif request.param == "delta":
+            yield lambda: DeltaTableDatabase(str(tmp_path / "delta"))
+        elif request.param == "sqlite":
+
+            def open_sqlite() -> ConnectorArrowDatabase:
+                connector = SQLiteConnector(str(tmp_path / "pipelines.sqlite"))
+                cleanup.callback(connector.close)
+                return ConnectorArrowDatabase(connector)
+
+            yield open_sqlite
+        else:
+            cleanup.enter_context(fake_spiral_sdk.install(tmp_path / "spiral"))
+
+            def open_spiral() -> ConnectorArrowDatabase:
+                connector = SpiralDBKeyedConnector("p", "pipelines", writable=True)
+                cleanup.callback(connector.close)
+                return ConnectorArrowDatabase(connector)
+
+            yield open_spiral
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
+@pytest.mark.parametrize(
+    "reverse_layout", [False, True], ids=["layout", "reversed-layout"]
+)
+def test_publish_list_and_load_from_a_fresh_repository(
+    open_repository_database: Callable[[], ArrowDatabaseProtocol],
+    tmp_path: Path,
+    reverse: bool,
+    reverse_layout: bool,
+) -> None:
+    results = InMemoryArrowDatabase()
+    first = _run_job("sales.daily", results, 10, reverse_layout=reverse_layout)
+    second = _run_job(("sales", "daily"), results, 20, reverse_layout=reverse_layout)
+    update = _run_job(first.name, results, 30, reverse_layout=reverse_layout)
+    saved_path = tmp_path / "saved.json"
+    update.save(saved_path)
+    expected_text = saved_path.read_bytes()
+    store = open_repository_database()
+    repository = PipelineRepository(store)
+    assert repository.list_pipelines() == []
+
+    initial_jobs = (second, first) if reverse else (first, second)
+    published = {job.name: repository.publish(job) for job in initial_jobs}
+    newest = repository.publish(update, description="Revised measurements")
+    assert all(entry.version == 1 for entry in published.values())
+    assert newest.version == 2
+    assert newest.published_at.utcoffset() == timedelta(0)
+    assert newest.job_hash.startswith(f"{PIPELINE_JSON_HASH_LABEL}:")
+    assert newest.function_nodes == ("total",)
+    assert newest.author is None
+    assert newest.description == "Revised measurements"
+
+    reader_store = open_repository_database()
+    reader = PipelineRepository(reader_store)
+    assert reader.list_pipelines() == [published[second.name], newest]
+    assert reader.list_pipelines(prefix="sales") == [published[second.name]]
+    assert reader.list_pipelines(prefix=("sales", "daily")) == [published[second.name]]
+    assert reader.list_pipelines(prefix="sale") == []
+    assert reader.list_pipelines(prefix="sales.daily") == [newest]
+    assert reader.list_versions("sales.daily") == [published[first.name], newest]
+    assert reader.list_versions(second.name) == [published[second.name]]
+    assert _totals(reader.load(first.name, database=results)) == [31, 32]
+    assert _totals(reader.load("sales.daily", ver=1, database=results)) == [11, 12]
+    assert _totals(reader.load(second.name, database=results)) == [21, 22]
+
+    update.save(saved_path)
+    stored = reader_store.get_all_records(("_pipeline_repository", "prdb_v1"))
+    assert stored is not None
+    latest_text = stored.filter(stored["version"].to_numpy() == 2)["saved_job"][0]
+    assert (
+        latest_text.as_py().encode("utf-8") == saved_path.read_bytes() == expected_text
+    )
+    assert _totals(PipelineJob.load(saved_path, database=results)) == [31, 32]
+
+    assert reader.list_versions("missing") == []
+    with pytest.raises(KeyError, match="missing"):
+        reader.load("missing")
+    with pytest.raises(KeyError, match="version 3"):
+        reader.load(first.name, ver=3)
+    with pytest.raises(ValueError, match="positive integer"):
+        reader.load(first.name, ver=0)
+    loaded = reader.load(first.name, database=results)
+    with pytest.raises(RuntimeError, match="load_only=True"):
+        loaded.run()
+    loaded.bind(sources=update.sources)
+    loaded.run(load_only=True)
+    assert loaded.nodes["total"].as_table().sort_by("trial")["total"].to_pylist() == [
+        31,
+        32,
+    ]
+
+
+def test_load_source_only_matches_file_loader_for_latest_and_pinned_versions(
+    tmp_path: Path,
+) -> None:
+    database = InMemoryArrowDatabase()
+    results = InMemoryArrowDatabase()
+    first = _run_job("daily", database, 10, result_database=results)
+    latest = _run_job("daily", database, 20, result_database=results)
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    version_one = repository.publish(first, name=("reports", "daily"))
+    version_two = repository.publish(latest, name=version_one.name)
+    assert (version_one.version, version_two.version) == (1, 2)
+
+    for version, job in ((None, latest), (version_one.version, first)):
+        saved = tmp_path / "job.json"
+        job.save(saved)
+        file_view = PipelineJob.load(
+            saved, database, result_database=results, read_only=True
+        )
+        view = repository.load(
+            version_one.name,
+            ver=version,
+            read_only=True,
+            database=database,
+            result_database=results,
+        )
+        assert isinstance(view, SourceOnlyPipelineJob)
+        assert view.name == file_view.name == job.name
+        assert view.labels == file_view.labels
+        assert view.unavailable == file_view.unavailable
+        assert set(view.unavailable) == set(job.nodes) - {"total"}
+        assert list(view.nodes) == list(file_view.nodes) == ["total"]
+        for label, source in view.nodes.items():
+            actual = source.as_table(all_info=True).sort_by("trial")
+            expected = job.nodes[label].as_source().as_table(all_info=True)
+            assert actual.num_rows == expected.num_rows > 0
+            assert actual.equals(expected.sort_by("trial"), check_metadata=True)
+
+
+def test_publish_under_multiple_names_preserves_job_name_and_saved_text(
+    open_repository_database: Callable[[], ArrowDatabaseProtocol], tmp_path: Path
+) -> None:
+    results = InMemoryArrowDatabase()
+    job = _run_job("original", results, 10)
+    path = tmp_path / "job.json"
+    job.save(path)
+    store = open_repository_database()
+    repository = PipelineRepository(store)
+    default = repository.publish(job)
+    flat = repository.publish(job, "reports", "Example author", "An alias")
+    weekly = repository.publish(job, ("reports", "weekly"))
+    daily = repository.publish(job, ("reports", "daily"))
+    assert default.name == ("original",)
+    assert flat.author == "Example author"
+    assert flat.description == "An alias"
+    assert default.author is None
+    assert repository.publish(job, ("reports",), author="Ignored on repeat") == flat
+    assert {entry.version for entry in (default, flat, weekly, daily)} == {1}
+    assert {entry.job_hash for entry in (default, flat, weekly, daily)} == {
+        default.job_hash
+    }
+    reader = PipelineRepository(open_repository_database())
+    assert reader.list_pipelines(prefix="reports") == [flat, daily, weekly]
+    assert reader.list_pipelines(prefix=("reports", "weekly")) == [weekly]
+    for name in ("reports", ("reports", "daily"), ("reports", "weekly")):
+        loaded = reader.load(name, database=results)
+        assert isinstance(loaded, PipelineJob)
+        assert loaded.name == job.name
+        assert _totals(loaded) == [11, 12]
+    stored = store.get_all_records(("_pipeline_repository", "prdb_v1"))
+    assert stored is not None
+    assert stored["saved_job"].to_pylist() == [path.read_text()] * 4
+
+
+def test_identical_latest_job_keeps_publication_and_reverting_appends() -> None:
+    results = InMemoryArrowDatabase()
+    store = InMemoryArrowDatabase()
+    repository = PipelineRepository(store)
+    original = _run_job("daily", results, 10, source_id="input")
+    equivalent = _run_job(original.name, results, 10, source_id="input")
+    first = repository.publish(original, description="First publication")
+    with (
+        patch.object(store, "add_records", wraps=store.add_records) as add_records,
+        patch.object(store, "flush_batch", wraps=store.flush_batch) as flush_batch,
+        patch.object(store, "flush", wraps=store.flush) as flush,
+    ):
+        assert repository.publish(equivalent, description="New description") == first
+        add_records.assert_not_called()
+        flush_batch.assert_not_called()
+        flush.assert_not_called()
+
+    changed_input = _run_job(original.name, results, 20, source_id="other_input")
+    changed_label = _run_job(
+        original.name, results, 10, label="renamed", source_id="input"
+    )
+    changed_database = _run_job(
+        original.name, results.at("other"), 10, source_id="input"
+    )
+    changes = tuple(
+        repository.publish(job)
+        for job in (changed_input, changed_label, changed_database)
+    )
+    assert changes[1].function_nodes == ("renamed",)
+    assert len({entry.job_hash for entry in (first, *changes)}) == 4
+    reverted = repository.publish(original)
+    assert reverted.job_hash == first.job_hash
+    assert reverted.version == 5
+    assert repository.list_versions("daily") == [first, *changes, reverted]
+
+
+def test_publishing_a_completed_job_keeps_its_pending_publication() -> None:
+    store = InMemoryArrowDatabase()
+    repository = PipelineRepository(store)
+    job = _run_job("daily", InMemoryArrowDatabase(), 10, run=False)
+    assert job._run_record()["status"] == "pending"
+    pending = repository.publish(job)
+
+    job.run()
+    assert job._run_record()["status"] == "complete"
+    with patch.object(store, "add_records", wraps=store.add_records) as add_records:
+        assert repository.publish(job) == pending
+        add_records.assert_not_called()
+    assert repository.list_versions(job.name) == [pending]
+
+
+def test_publication_ignores_saved_unbound_source_list() -> None:
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    job = _run_job("daily", InMemoryArrowDatabase(), 10, run=False)
+    original = repository.publish(job)
+    document = json.loads(job._saved_text())
+    document["run"]["unbound_sources"] = [next(iter(document["bindings"]["sources"]))]
+    with patch.object(job, "_saved_text", return_value=json.dumps(document)):
+        assert repository.publish(job) == original
+    assert repository.list_versions(job.name) == [original]
+
+
+@pytest.mark.parametrize("binding", ["database", "result_database"])
+def test_publication_versions_track_database_locations(binding: str) -> None:
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    database = InMemoryArrowDatabase()
+    results = InMemoryArrowDatabase()
+    original = _run_job("daily", database, 10, result_database=results)
+    first = repository.publish(original)
+    changed = _run_job(
+        original.name,
+        database.at("other") if binding == "database" else database,
+        10,
+        result_database=results.at("other")
+        if binding == "result_database"
+        else results,
+    )
+    assert (
+        original._run_record()["node_job_content_hashes"]
+        == changed._run_record()["node_job_content_hashes"]
+    )
+    second = repository.publish(changed)
+    assert second.version == 2
+    assert second.job_hash != first.job_hash
+
+
+def test_publication_versions_track_saved_node_job_content_hashes() -> None:
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    job = _run_job("daily", InMemoryArrowDatabase(), 10)
+    first = repository.publish(job)
+    document = json.loads(job._saved_text())
+    assert document["run"]["node_job_content_hashes"]["total"] is not None
+    document["run"]["node_job_content_hashes"]["total"] = None
+    with patch.object(job, "_saved_text", return_value=json.dumps(document)):
+        second = repository.publish(job)
+    assert second.version == 2
+    assert second.job_hash != first.job_hash
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
+def test_publication_names_and_prefixes_preserve_component_order(reverse: bool) -> None:
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    results = InMemoryArrowDatabase()
+    job = _run_job("original", results, 10)
+    names = [("reports", "daily", "counts"), ("daily", "reports", "counts")]
+    for name in reversed(names) if reverse else names:
+        assert repository.publish(job, name=name).version == 1
+    for name in names:
+        assert [entry.name for entry in repository.list_pipelines(prefix=name[:2])] == [
+            name
+        ]
+        assert _totals(repository.load(name, 1, database=results)) == [11, 12]
+
+
+@pytest.mark.parametrize("overlap_at_flush", [False, True], ids=["add", "flush"])
+def test_overlapping_publications_of_one_name(
+    open_repository_database: Callable[[], ArrowDatabaseProtocol],
+    overlap_at_flush: bool,
+) -> None:
+    _check_overlapping_publications(
+        open_repository_database, overlap_at_flush=overlap_at_flush
+    )
+
+
+def _check_overlapping_publications(
+    open_repository_database: Callable[[], ArrowDatabaseProtocol],
+    *,
+    overlap_at_flush: bool,
+) -> None:
+    results = InMemoryArrowDatabase()
+    first = PipelineRepository(open_repository_database())
+    second_database = open_repository_database()
+    second = PipelineRepository(second_database)
+    original = first.publish(_run_job("daily", results, 10))
+    unrelated = first.publish(_run_job("weekly", results, 20))
+    first_update = _run_job("daily", results, 30)
+    second_update = _run_job("daily", results, 40)
+    read_latest = second._latest
+    flush_batch = second_database.flush_batch
+    shared_queue = isinstance(second_database, InMemoryArrowDatabase)
+    winner: PipelinePublication | None = None
+
+    def read_before_first_write(name: tuple[str, ...]) -> PipelinePublication | None:
+        nonlocal winner
+        latest = read_latest(name)
+        assert latest == original
+        if not overlap_at_flush:
+            winner = first.publish(first_update)
+        return latest
+
+    def flush_after_first_write(path: tuple[str, ...]) -> None:
+        nonlocal winner
+        if overlap_at_flush:
+            with patch.object(first, "_latest", return_value=original):
+                if shared_queue:
+                    with pytest.raises(
+                        ValueError, match="already exist in the pending"
+                    ):
+                        _ = first.publish(first_update)
+                else:
+                    winner = first.publish(first_update)
+        flush_batch(path)
+
+    with (
+        patch.object(second, "_latest", side_effect=read_before_first_write),
+        patch.object(
+            second_database, "flush_batch", side_effect=flush_after_first_write
+        ),
+    ):
+        if not overlap_at_flush:
+            with pytest.raises(ValueError, match="already exist in the stored"):
+                _ = second.publish(second_update)
+        elif shared_queue:
+            winner = second.publish(second_update)
+        else:
+            with pytest.raises(
+                PipelinePublicationConflictError,
+                match=r"daily.*version 2.*another publisher",
+            ):
+                _ = second.publish(second_update)
+
+    assert winner is not None and winner.version == 2
+    reader = PipelineRepository(open_repository_database())
+    assert reader.list_versions("daily") == [original, winner]
+    assert reader.list_versions("weekly") == [unrelated]
+    assert _totals(reader.load("daily", 1, database=results)) == [11, 12]
+    assert _totals(reader.load("daily", database=results)) == (
+        [41, 42] if overlap_at_flush and shared_queue else [31, 32]
+    )
+    assert _totals(reader.load("weekly", database=results)) == [21, 22]
+
+
+@pytest.mark.parametrize("same_text", [True, False], ids=["same-text", "changed-text"])
+def test_overlapping_publications_with_matching_job_hash(
+    tmp_path: Path, same_text: bool
+) -> None:
+    path = str(tmp_path / "pipelines.sqlite")
+    with (
+        SQLiteConnector(path) as first_connector,
+        SQLiteConnector(path) as second_connector,
+    ):
+        results = InMemoryArrowDatabase()
+        first = PipelineRepository(ConnectorArrowDatabase(first_connector))
+        second_database = ConnectorArrowDatabase(second_connector)
+        second = PipelineRepository(second_database)
+        job = _run_job("daily", results, 10)
+        original = first.publish(job)
+        update = _run_job("daily", results, 20)
+        flush_batch = second_database.flush_batch
+        committed: list[PipelinePublication] = []
+
+        def flush_after_first_write(path: tuple[str, ...]) -> None:
+            committed.append(first.publish(update, author="first"))
+            flush_batch(path)
+
+        saved = update._saved_text()
+        # JSON whitespace changes the saved bytes without affecting the canonical hash.
+        candidate = saved if same_text else saved + "\n"
+        with (
+            patch.object(
+                second_database, "flush_batch", side_effect=flush_after_first_write
+            ),
+            patch.object(update, "_saved_text", side_effect=[candidate, saved]),
+        ):
+            if same_text:
+                assert second.publish(update, author="second") == committed[0]
+            else:
+                with pytest.raises(PipelinePublicationConflictError, match="version 2"):
+                    _ = second.publish(update, author="second")
+        assert committed[0].author == "first"
+        assert first.list_versions("daily") == [original, *committed]
+
+
+@pytest.mark.parametrize("has_version", [False, True], ids=["first", "update"])
+def test_failed_flush_does_not_publish_pending_row(
+    open_repository_database: Callable[[], ArrowDatabaseProtocol], has_version: bool
+) -> None:
+    store = open_repository_database()
+    writer = PipelineRepository(store)
+    results = InMemoryArrowDatabase()
+    job = _run_job("daily", results, 20)
+    previous = [writer.publish(_run_job("daily", results, 10))] if has_version else []
+    version = len(previous) + 1
+    with (
+        patch.object(store, "flush_batch", side_effect=OSError("commit failed")),
+        pytest.raises(OSError, match="commit failed"),
+    ):
+        _ = writer.publish(job, author="Original author")
+
+    reader = PipelineRepository(open_repository_database())
+    for repository in (writer, reader):
+        assert repository.list_pipelines() == previous
+        assert repository.list_versions(job.name) == previous
+        with pytest.raises(KeyError, match=f"version {version}"):
+            _ = repository.load(job.name, ver=version)
+        if has_version:
+            assert _totals(repository.load(job.name, database=results)) == [11, 12]
+        else:
+            with pytest.raises(KeyError, match="no publications"):
+                _ = repository.load(job.name)
+
+    with patch.object(store, "flush_batch", wraps=store.flush_batch) as flush_batch:
+        publication = writer.publish(job, author="Retry author")
+        flush_batch.assert_called_once()
+    assert publication.version == version
+    assert publication.author == "Original author"
+    assert reader.list_pipelines() == [publication]
+    assert reader.list_versions(job.name) == [*previous, publication]
+    assert _totals(reader.load(job.name, ver=version, database=results)) == [21, 22]
+
+
+def test_unrelated_publish_does_not_commit_failed_publication(
+    open_repository_database: Callable[[], ArrowDatabaseProtocol],
+) -> None:
+    store = open_repository_database()
+    repository = PipelineRepository(store)
+    results = InMemoryArrowDatabase()
+    alpha = _run_job(("reports", "alpha"), results, 10)
+    beta = _run_job(("reports", "beta"), results, 20)
+    original_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    original_text = alpha._saved_text()
+    with (
+        patch.object(store, "flush_batch", side_effect=OSError("commit failed")),
+        patch("orcapod.pipeline.repository.datetime", wraps=datetime) as clock,
+        patch.object(alpha, "_saved_text", return_value=original_text),
+        pytest.raises(OSError, match="commit failed"),
+    ):
+        clock.now.return_value = original_time
+        repository.publish(
+            alpha, author="Original author", description="Original description"
+        )
+
+    assert repository.list_versions(alpha.name) == []
+    published = repository.publish(beta)
+    reader = PipelineRepository(open_repository_database())
+    assert reader.list_versions(beta.name) == [published]
+    assert _totals(reader.load(beta.name, 1, database=results)) == [21, 22]
+    assert reader.list_versions(alpha.name) == []
+    with pytest.raises(KeyError, match="version 1"):
+        reader.load(alpha.name, 1, database=results)
+
+    with patch.object(alpha, "_saved_text", return_value=original_text + "\n"):
+        retried = repository.publish(alpha, author="Retry author")
+    assert retried.version == 1
+    assert retried.published_at == original_time
+    assert retried.author == "Original author"
+    assert retried.description == "Original description"
+    assert reader.list_versions(alpha.name) == [retried]
+    stored = reader._publication_rows(alpha.name, 1)
+    assert stored is not None
+    assert stored["saved_job"].to_pylist() == [original_text]
+
+
+def test_publication_checks_committed_row_after_flush_raises() -> None:
+    store = InMemoryArrowDatabase()
+    repository = PipelineRepository(store)
+    job = _run_job("daily", InMemoryArrowDatabase(), 10)
+    flush = store.flush_batch
+
+    def commit_then_raise(path: tuple[str, ...]) -> None:
+        flush(path)
+        raise OSError("commit acknowledgement lost")
+
+    with patch.object(store, "flush_batch", side_effect=commit_then_raise):
+        publication = repository.publish(job)
+    assert repository.list_versions(job.name) == [publication]
+
+
+@pytest.mark.parametrize(
+    "retry_at_new_version", [False, True], ids=["original-version", "new-version"]
+)
+def test_retry_returns_committed_publication_after_a_newer_version(
+    retry_at_new_version: bool,
+) -> None:
+    store = InMemoryArrowDatabase()
+    writer = PipelineRepository(store)
+    reader = PipelineRepository(store.at())
+    results = InMemoryArrowDatabase()
+    job = _run_job("daily", results, 10)
+    if retry_at_new_version:
+        with (
+            patch.object(store, "flush_batch", side_effect=OSError("commit failed")),
+            pytest.raises(OSError, match="commit failed"),
+        ):
+            _ = writer.publish(job, author="First author")
+        _ = reader.publish(_run_job(job.name, results, 20))
+
+    flush = store.flush_batch
+    with ExitStack() as patches:
+
+        def commit_then_fail_readback(path: tuple[str, ...]) -> None:
+            flush(path)
+            _ = patches.enter_context(
+                patch.object(
+                    store, "get_record_by_id", side_effect=OSError("readback failed")
+                )
+            )
+
+        _ = patches.enter_context(
+            patch.object(store, "flush_batch", side_effect=commit_then_fail_readback)
+        )
+        with pytest.raises(OSError, match="readback failed"):
+            _ = writer.publish(job, author="First author")
+
+    original = reader.list_versions(job.name)[-1]
+    assert original.version == (2 if retry_at_new_version else 1)
+    newer = reader.publish(_run_job(job.name, results, 30))
+    original_text = job._saved_text()
+    with patch.object(job, "_saved_text", return_value=original_text + "\n"):
+        assert writer.publish(job, author="Retry author") == original
+    assert original.author == "First author"
+    assert reader.list_versions(job.name)[-2:] == [original, newer]
+    assert _totals(reader.load(job.name, database=results)) == [31, 32]
+
+    republished = writer.publish(job)
+    assert republished.version == newer.version + 1
+    assert _totals(reader.load(job.name, database=results)) == [11, 12]
+
+
+@pytest.mark.parametrize("committed", [False, True], ids=["failed", "committed"])
+def test_delta_auto_flush_error_preserves_publication_candidate(
+    tmp_path: Path, committed: bool
+) -> None:
+    path = str(tmp_path / "repository")
+    store = DeltaTableDatabase(path, batch_size=1)
+    writer = PipelineRepository(store)
+    reader = PipelineRepository(DeltaTableDatabase(path))
+    job = _run_job("daily", InMemoryArrowDatabase(), 10)
+    original_text = job._saved_text()
+    original_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    flush = store.flush_batch
+
+    def fail_auto_flush(record_path: tuple[str, ...]) -> None:
+        if committed:
+            flush(record_path)
+        raise OSError("auto-flush failed")
+
+    publication = None
+    with (
+        patch.object(store, "flush_batch", side_effect=fail_auto_flush) as auto_flush,
+        patch("orcapod.pipeline.repository.datetime", wraps=datetime) as clock,
+        patch.object(job, "_saved_text", return_value=original_text),
+    ):
+        clock.now.return_value = original_time
+        if committed:
+            publication = writer.publish(job, author="Original author")
+        else:
+            with pytest.raises(OSError, match="auto-flush failed"):
+                _ = writer.publish(job, author="Original author")
+        auto_flush.assert_called_once()
+
+    if not committed:
+        assert reader.list_versions(job.name) == []
+        with (
+            patch("orcapod.pipeline.repository.datetime", wraps=datetime) as clock,
+            patch.object(job, "_saved_text", return_value=original_text + "\n"),
+        ):
+            clock.now.return_value = original_time + timedelta(days=1)
+            publication = writer.publish(job, author="Retry author")
+
+    assert publication is not None
+    assert publication.version == 1
+    assert publication.published_at == original_time
+    assert publication.author == "Original author"
+    assert reader.list_versions(job.name) == [publication]
+    stored = reader._publication_rows(job.name, 1)
+    assert stored is not None
+    assert stored["saved_job"].to_pylist() == [original_text]
+
+
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="ITL-1968: keyed payload reads"
+)
+def test_exact_spiral_load_filters_by_record_key(tmp_path: Path) -> None:
+    results = InMemoryArrowDatabase()
+    with (
+        fake_spiral_sdk.install(tmp_path),
+        SpiralDBKeyedConnector("p", "snapshots", writable=True) as connector,
+    ):
+        repository = PipelineRepository(ConnectorArrowDatabase(connector))
+        first = _run_job(("sample", "daily"), results, 10)
+        repository.publish(first)
+        repository.publish(_run_job(first.name, results, 20))
+        fake_spiral_sdk.scan_log.clear()
+        fake_spiral_sdk.count_log.clear()
+
+        assert _totals(repository.load(first.name, 1, database=results)) == [11, 12]
+        payload_reads = [
+            scan
+            for scan in fake_spiral_sdk.scan_log + fake_spiral_sdk.count_log
+            if scan.columns is None or "saved_job" in scan.columns
+        ]
+        assert payload_reads
+        assert all(scan.filter is not None for scan in payload_reads)
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        pytest.param(
+            operation,
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=AssertionError,
+                reason="ITL-1968: SQL payload predicates",
+            ),
+        )
+        for operation in ("load", "publish")
+    ]
+    + ["repeat"],
+)
+def test_sql_saved_text_reads_use_record_key(tmp_path: Path, operation: str) -> None:
+    results = InMemoryArrowDatabase()
+    with SQLiteConnector(str(tmp_path / "repository.sqlite")) as connector:
+        repository = PipelineRepository(ConnectorArrowDatabase(connector))
+        first = _run_job(("reports", "daily"), results, 10)
+        repository.publish(first)
+        second = _run_job(first.name, results, 20)
+        repository.publish(second)
+        third = _run_job(first.name, results, 30)
+        with patch.object(
+            connector, "iter_batches", wraps=connector.iter_batches
+        ) as read:
+            if operation == "load":
+                assert _totals(repository.load(first.name, 1, database=results)) == [
+                    11,
+                    12,
+                ]
+            elif operation == "repeat":
+                assert repository.publish(second).version == 2
+            else:
+                assert repository.publish(third).version == 3
+        payload_reads = [
+            (
+                query,
+                call.kwargs.get("params", call.args[1] if len(call.args) > 1 else None),
+            )
+            for call in read.call_args_list
+            for query in (call.args[0],)
+            if query.startswith("SELECT")
+            and ("SELECT *" in query or '"saved_job"' in query)
+        ]
+        if operation == "repeat":
+            assert not payload_reads
+        else:
+            assert payload_reads
+            assert all(" WHERE " in query and params for query, params in payload_reads)
+
+
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="ITL-1968: cold Delta key filter"
+)
+def test_cold_delta_exact_load_does_not_materialize_history(tmp_path: Path) -> None:
+    path = tmp_path / "repository"
+    writer = PipelineRepository(DeltaTableDatabase(path))
+    results = InMemoryArrowDatabase()
+    job = _run_job(("reports", "daily"), results, 10)
+    writer.publish(job)
+    writer.publish(_run_job(job.name, results, 20))
+    cold = DeltaTableDatabase(path)
+    with patch.object(cold, "_scan_rows", wraps=cold._scan_rows) as unfiltered:
+        assert _totals(
+            PipelineRepository(cold).load(job.name, 1, database=results)
+        ) == [11, 12]
+        unfiltered.assert_not_called()
+
+
+@pytest.mark.parametrize("name", ["", (), ("sales", "")])
+def test_refuse_unnamed_jobs(name: str | tuple[str, ...]) -> None:
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    with pytest.raises(ValueError, match="non-empty"):
+        repository.publish(PipelineJob(name=name))
+    assert repository.list_pipelines() == []
+
+
+def test_spiral_repository_reads_do_not_write(tmp_path: Path) -> None:
+    with fake_spiral_sdk.install(tmp_path):
+        results = InMemoryArrowDatabase()
+        writer = SpiralDBKeyedConnector("p", "published", writable=True)
+        job = _run_job("daily", results, 10)
+        publication = PipelineRepository(ConnectorArrowDatabase(writer)).publish(job)
+        writer.close()
+
+        mutators = (
+            (ConnectorArrowDatabase, "flush"),
+            (ConnectorArrowDatabase, "flush_batch"),
+            (fake_spiral_sdk.FakeProject, "create_keyed_table"),
+            (fake_spiral_sdk.FakeKeyedTable, "set_metadata"),
+            (fake_spiral_sdk.FakeKeyedTable, "append"),
+            (fake_spiral_sdk.FakeKeyedTable, "writer"),
+            (fake_spiral_sdk.FakeWriter, "append"),
+            (fake_spiral_sdk.FakeWriter, "finish"),
+            (fake_spiral_sdk.FakeWriter, "abort"),
+        )
+        with ExitStack() as cleanup:
+            spies = [
+                cleanup.enter_context(patch.object(owner, method, autospec=True))
+                for owner, method in mutators
+            ]
+            connector = SpiralDBKeyedConnector("p", "published", writable=True)
+            cleanup.callback(connector.close)
+            database = ConnectorArrowDatabase(connector)
+            repository = PipelineRepository(database)
+            empty = PipelineRepository(database.at("empty"))
+            assert empty.list_pipelines() == empty.list_versions(job.name) == []
+            with pytest.raises(KeyError, match="daily"):
+                empty.load(job.name, ver=1)
+            fake_spiral_sdk.scan_log.clear()
+            fake_spiral_sdk.count_log.clear()
+            assert repository.list_pipelines() == [publication]
+            assert repository.list_versions(job.name) == [publication]
+            assert not fake_spiral_sdk.scan_log
+            assert len(fake_spiral_sdk.count_log) == 2
+            assert all(
+                scan.columns is not None
+                and len(scan.columns) == 9
+                and "saved_job" not in scan.columns
+                for scan in fake_spiral_sdk.count_log
+            )
+            assert _totals(repository.load(job.name, database=results)) == [11, 12]
+            for spy in spies:
+                spy.assert_not_called()
+
+
+def test_spiral_repository_records_authenticated_author(tmp_path: Path) -> None:
+    principal = SimpleNamespace(
+        type="workload", workload=SimpleNamespace(workload_id="work_example")
+    )
+    with (
+        fake_spiral_sdk.install(tmp_path),
+        patch.object(
+            fake_spiral_sdk.FakeClient, "authorization", create=True
+        ) as authorization,
+        SpiralDBKeyedConnector("p", "pipelines", writable=True) as connector,
+    ):
+        authorization.read_caller.return_value = SimpleNamespace(principal=principal)
+        repository = PipelineRepository(ConnectorArrowDatabase(connector))
+        job = _run_job("daily", InMemoryArrowDatabase(), 10)
+        entry = repository.publish(job)
+        assert entry.author == "workload:work_example"
+        assert repository.publish(job) == entry
+        explicit = repository.publish(job, name="other", author="Example author")
+        assert explicit.author == "Example author"
+        assert repository.list_pipelines() == [entry, explicit]
+        authorization.read_caller.assert_called_once_with()
+
+
+def test_read_published_results_without_function_module(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module_path = tmp_path / "repository_example_pods.py"
+    module_path.write_text(
+        """\
+from orcapod import function_pod
+
+@function_pod(output_keys="total")
+def add(x: int, y: int) -> int:
+    return x + y
+
+@function_pod(output_keys="double")
+def double(total: int) -> int:
+    return 2 * total
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    pods = importlib.import_module(module_path.stem)
+    path = tmp_path / "database"
+    database = DeltaTableDatabase(path)
+    job = PipelineJob(name=("measurements", "daily"), database=database)
+    with job:
+        source = DictSource(
+            data=[
+                {"group": "a", "trial": 1, "x": 3, "y": 5},
+                {"group": "a", "trial": 2, "x": 2, "y": 4},
+            ],
+            tag_columns=["group", "trial"],
+            tag_only_columns=True,
+            source_id="measurements",
+        )
+        added = pods.add.pod(source, label="total")
+        _ = pods.double.pod(added, label="double")
+    job.run()
+    PipelineRepository(database).publish(job)
+    module_path.unlink()
+
+    _ = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """\
+import importlib.util
+import sys
+
+from orcapod import PipelineRepository
+from orcapod.databases import DeltaTableDatabase
+
+assert importlib.util.find_spec(sys.argv[2]) is None
+repository = PipelineRepository(DeltaTableDatabase(sys.argv[1], create_base_path=False))
+job = repository.load(("measurements", "daily"))
+for label, expected in {"total": [8, 6], "double": [16, 12]}.items():
+    rows = job.nodes[label].as_source().as_table().sort_by("trial")
+    assert rows[label].to_pylist() == expected
+""",
+            str(path),
+            module_path.stem,
+        ],
+        check=True,
+    )

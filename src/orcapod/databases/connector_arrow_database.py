@@ -74,6 +74,7 @@ from orcapod.errors import (
     UnstorableTableNameError,
 )
 from orcapod.logical_types.canonical_form import storage_form_schema
+from orcapod.protocols.database_protocols import PublisherIdentityProtocol
 from orcapod.protocols.db_connector_protocol import ColumnInfo, DBConnectorProtocol
 from orcapod.utils.arrow_utils import (
     normalize_schema_to_large_types,
@@ -516,8 +517,12 @@ class ConnectorArrowDatabase:
         *,
         schema: str | None,
         columns: Collection[str] | None = None,
+        project_spiral: bool = False,
     ) -> pa.Table | None:
         """Fetch committed records for a path, with an optional column selection.
+
+        SpiralDB job reads reuse the run's cached whole-table scan. Committed
+        publication metadata reads can project at the service to omit the payload.
 
         Raises:
             OrcapodDatabaseReadError: If the table cannot be found or read, on
@@ -541,9 +546,14 @@ class ConnectorArrowDatabase:
                 return None
             schema, name = table
             if (tables := self._spiral) is not None:
+                rows = (
+                    tables.scan(name, columns=columns)
+                    if project_spiral and columns is not None
+                    else tables.scan(name)
+                )
                 batches = [
                     batch if columns is None else batch.select(columns)
-                    for batch in tables.scan(name)
+                    for batch in rows
                 ]
             else:
                 projection = (
@@ -810,6 +820,12 @@ class ConnectorArrowDatabase:
         from orcapod.protocols.database_protocols import keeps_field_metadata
 
         return keeps_field_metadata(self._connector)
+
+    def get_publisher_identity(self) -> str | None:
+        """Return the connector's authenticated identity when it exposes one."""
+        if isinstance(self._connector, PublisherIdentityProtocol):
+            return self._connector.get_publisher_identity()
+        return None
 
     def validate_records(self, records: pa.Table) -> None:
         """Raise ``ValueError`` if the connector could not store ``records`` as given.
@@ -1679,6 +1695,8 @@ class ConnectorArrowDatabase:
         record_id: str | bytes,
         record_id_column: str | None = None,
         flush: bool = False,
+        *,
+        committed_only: bool = False,
     ) -> pa.Table | None:
         if flush:
             self.flush()
@@ -1687,7 +1705,9 @@ class ConnectorArrowDatabase:
         schema = self._schema_from_record_key(record_key)
 
         # Check pending first
-        if record_id in self._pending_record_ids.get(record_key, set()):
+        if not committed_only and record_id in self._pending_record_ids.get(
+            record_key, set()
+        ):
             pending = self._pending_batches[record_key]
             filtered = pending.filter(pc.field(self.RECORD_ID_COLUMN) == record_id)
             if filtered.num_rows > 0:
@@ -1801,6 +1821,7 @@ class ConnectorArrowDatabase:
         flush: bool = False,
         *,
         columns: Collection[str] | None = None,
+        committed_only: bool = False,
     ) -> pa.Table | None:
         if flush:
             self.flush()
@@ -1811,7 +1832,10 @@ class ConnectorArrowDatabase:
         )
 
         if columns is None:
-            all_records = self.get_all_records(
+            read_records = (
+                self.get_committed_records if committed_only else self.get_all_records
+            )
+            all_records = read_records(
                 record_path, record_id_column=self.RECORD_ID_COLUMN
             )
         else:
@@ -1820,9 +1844,12 @@ class ConnectorArrowDatabase:
             required.extend(name for name, _ in pairs if name not in required)
             key = self._get_record_key(record_path)
             committed = self._get_committed_table(
-                record_path, schema=self._schema_from_record_key(key), columns=required
+                record_path,
+                schema=self._schema_from_record_key(key),
+                columns=required,
+                project_spiral=committed_only,
             )
-            pending = self._pending_batches.get(key)
+            pending = None if committed_only else self._pending_batches.get(key)
             parts = [
                 part.select(required)
                 for part in (committed, pending)
